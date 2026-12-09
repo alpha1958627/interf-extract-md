@@ -134,6 +134,12 @@ python -m unittest discover -s tests -v
 
 `max_cells` 默认 `2×10⁷`；双精度下至少需要 `8 · Nx · Ny · Nz` 字节。
 
+## 结果图
+
+![三种界面提取方法示意](docs/assets/methods.png)
+
+![三种方法的同一截面对比](docs/assets/interface_comparison.png)
+
 ## 相关仓库
 
 | 仓库 | 关系 |
