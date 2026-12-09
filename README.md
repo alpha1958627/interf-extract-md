@@ -1,184 +1,143 @@
-# InterfExtractMD
+# interf-extract-md —— 从 LAMMPS 轨迹提取液膜界面并计算高度涨落谱
 
-从MD粒子坐标重建液气界面，用同一构型比较**硬分箱、高斯密度和邻居密度**。仓库提供三种方法的实现、截面对照和可运行示例，便于选择适合自己分析目标的界面定义。
+从正交三向周期盒的 LAMMPS `dump custom` 轨迹（含 `.gz`）重建液膜自由表面的高度场 `h(x,y)`，
+再对高度场做二维 FFT，得到**界面高度涨落的每模功率谱** `P(q)`。
 
-## 三种方法，三种观察方式
+> **本仓库只输出实测谱，不含理论谱实现。** 与毛细波理论（CWT）平衡参照
+> `P(q) = k_B T / (γ L_x L_y q²)` 的对比曲线需自行提供；仓库内没有 CWT 或 OU–SE 理论谱的代码。
 
-![三种界面提取方法示意](docs/assets/methods.png)
+## 物理问题
 
-| 方法 | 密度在哪里计算 | 如何形成界面 | 适用场景 |
-|---|---|---|---|
-| **硬分箱** | 固定三维小盒子 | 粒子计数形成密度，再取阈值等值面 | 密度分布、粗尺度表面、分箱与采样分析 |
-| **高斯密度** | 固定空间网格点 | 粒子贡献按距离加权叠加，再取阈值等值面 | 连续界面、短波起伏、时间平均效果 |
-| **邻居密度** | 每个粒子的中心 | 先识别液体粒子，再取横向箱内最高的液体粒子 | 液体粒子识别、局部结构、粒子尺度表面 |
+- 从 MD 轨迹得到液膜自由面的高度场。
+- 计算高度涨落的功率谱，用于与毛细波理论（CWT）平衡谱对照。
+- 提供三种界面定义，便于评估定义本身对谱的影响。
 
-## 同一截面，直接比较
+## 三种界面定义
 
-![三种方法的同一截面对比](docs/assets/interface_comparison.png)
+| 方法 | 函数 | 做法 |
+|---|---|---|
+| 硬分箱 | `hard_bin_density` | `floor(p/L·shape)` 逐粒子计入唯一 bin，`np.bincount` 后除以 `prod(L/shape)`。粒子先 `(p − box[:,0]) % lengths` 折回周期盒 |
+| 高斯密度 | `gaussian_density` | **直接 particle-to-grid**：在 bin 中心评估 `exp(−d²/2ξ²)`，截断 `truncate = 4ξ`，每维权重单独归一化 `w/w.sum()`（保证每个截断核总质量 = 1 个粒子），三向张量积后 `np.add.at` 累加，再除以网格体积 |
+| 邻居密度 | `neighbour_density` | `cKDTree(p, boxsize=lengths).query_ball_point(..., return_length=True) − 1`（排除自身、含键伙伴、周期最小镜像），`ρ_i = count / (4πr³/3)` |
 
-图中三条曲线取自同一条 **300σ × 300σ二聚体液膜**轨迹的同一瞬时帧、同一物理截面：黑线为硬分箱，红线为高斯密度，蓝线为邻居密度取面。灰点是粒子在薄层中的投影，密度计算和邻居计数使用完整的三维流体粒子构型。
+默认参数：高斯 `width = 1/√20 ≈ 0.2236σ`，邻居 `r = 3.5σ`，液体判据 `ρ_i > 0.415`。
 
-硬分箱保留明显的局部起伏，高斯密度给出更平顺的轮廓，邻居法呈现粒子尺度的表面结构。三条曲线保留各自的绝对高度，直观展示不同界面定义得到的位置和形态。
+### 两种高斯模式容易混淆
 
-[查看更宽的截面](docs/assets/interface_wide.png)
+- `gaussian_density()` —— 上表的**直接赋值**版本，逐粒子 Python 循环，是参考实现而非高效实现。
+- `gaussian_filter_density()` —— 对已有数密度网格做 `scipy.ndimage.gaussian_filter(mode="wrap", truncate=4)`，σ 以格点计 `width/(L/shape)`。
 
-<details>
-<summary>截面对照的参数</summary>
+**CLI 默认用后者**（`--gaussian-mode binned`）。
 
-| 项目 | 设置 |
-|---|---|
-| 硬分箱 | 盒体积 $1\sigma^3$，横向300 × 300 |
-| 高斯密度 | $\xi=\sigma/\sqrt{20}$；横向间距0.25σ，竖向间距0.125σ |
-| 两种密度等值面 | $\rho_c=\rho_{\mathrm{bulk}}/10$，沿实际线性交点取连续主液膜分支 |
-| 邻居密度 | $r_c=3.5\sigma$；$\rho_i>0.415\sigma^{-3}$；横向箱1σ × 1σ |
-| 截面 | $y=150.5\sigma$；图中 $x=140$–$160\sigma$ |
-| 时间处理 | 三种方法均为同一瞬时构型 |
+### 邻居法的取面
 
-</details>
+`neighbour_surface` 取 `ρ_i > 0.415` 为液体，每个横向 bin 取**最高液体粒子的实际 z**；
+无液体的 bin 记 `NaN`。
 
-## 方法原理
+## 从高度场到涨落谱
 
-### 硬分箱
+### 功率谱
 
-将空间划成小盒子，每个粒子按其中心位置计入一个盒子。局部数密度为
+`power_spectrum()`：减均值 → `abs(fft2(h − ⟨h⟩) / h.size)**2`，波数 `2π · fftfreq`。
 
-$$\rho_B(t)=N_B(t)/V_B.$$
+强制两项检查：
 
-沿竖直方向对密度作分段线性插值，取液体侧向气体侧的阈值交点。时间平均时，先累计各帧密度，再提取界面；盒尺寸和观察窗口共同确定密度的采样尺度。
+- Parseval 恒等式 `power.sum() == h.var()`
+- 出现任何 `NaN` 直接报错
 
-### 高斯密度
+### 环平均谱
 
-每个粒子向附近网格点贡献连续权重：
+`radial_spectrum()` 按半开环带 `searchsorted` 分箱，对实际二维模态功率做**算术平均**
+（per-mode mean，不是壳积分），输出 `mode_count`，跳过零模与空环带。
 
-$$\rho_\xi(\mathbf r,t)=\sum_i W_\xi(\mathbf r-\mathbf r_i(t)),\qquad W_\xi\propto\exp[-|\mathbf r|^2/(2\xi^2)].$$
+横坐标用 `q_effective = ⟨q⁻²⟩^(−1/2)`，使 `C/q²` 形式的环均严格落在 `C/q_eff²`。
 
-实现采用**直接粒子到网格的高斯加权**，每个截断核归一化后总贡献为一个粒子，再从密度场中提取阈值界面。核宽 $\xi$ 控制界面观测的空间尺度。
+CLI 自动取：
 
-### 邻居密度
+- `qmin` = 最小非零 `|qx|, |qy|`
+- `qmax` = `min(π Nx/Lx, π Ny/Ly)`（较小轴的 Nyquist）
+- 分箱 `geomspace(qmin, qmax, --bins)`，默认 40 带
 
-以粒子 $i$ 为中心，统计半径 $r_c$ 球内的邻居：
+> 共轭模态计入 `mode_count`，但**不是独立样本数**。面积补偿与 `q²` 补偿需自行相乘。
 
-$$\rho_i=\frac{\#\{j\ne i:|\mathbf r_j-\mathbf r_i|_{\mathrm{PBC}}\le r_c\}}{4\pi r_c^3/3}.$$
+## 关键假设与失效边界
 
-将密度超过阈值的粒子标记为液体，再取各横向箱内最高液体粒子的坐标作为高度。计数使用三维周期最小镜像距离，排除中心自身，保留二聚体的键伙伴。示意图中的圆表示三维球形邻域。
+### 取面
 
-## 快速开始
-
-```bash
-python -m pip install -r requirements.txt
-python examples/synthetic_demo.py
-python examples/make_demo_dump.py output/demo.dump.gz
-python -m interfextract output/demo.dump.gz --types 1 --methods hard gaussian neighbor --shape 24 24 40 --level 0.4 --reference-height 9 --output output/demo_analysis
-python -m unittest discover -s tests -v
-```
-
-示例生成一片合成粒子液膜，依次运行三种方法，输出界面覆盖情况及功率归一化检查。README中的截面图展示真实MD构型，示例用于演示计算流程。
-
-### 直接处理 LAMMPS 轨迹
-
-命令行读取正交、三向周期的 `dump custom` 或 `.gz` 文件，按 `--types` 选择流体珠子。运行后得到原始高度、缺列掩膜、二维功率及环均 CSV，`summary.json` 记录实际帧数、参数和文件 SHA。
-
-```bash
-python -m interfextract film.dump.gz --types 1 --methods hard gaussian --shape 64 64 80 --start 100000 --stop 100200 --level 0.08 --reference-height 12 --gaussian-mode binned --width 0.22360679775 --output output/film_window
-```
-
-上述阈值、网格和步号仅作命令格式示例，应按自己的体系设置。CLI 高斯默认采用**硬分箱时均密度再卷积**，与下文 API `gaussian_density()` 的**直接粒子到网格赋值**分别记录。邻居法在每帧提取高度后平均。完整选项、两种高斯模式、时间平均顺序和缺列处理见[使用说明](docs/usage.md)。
-
-### 二维 FFT 和环均谱
-
-```python
-import numpy as np
-from interfextract import power_spectrum, radial_spectrum
-
-power, qx, qy = power_spectrum(height, box)
-bands = radial_spectrum(power, qx, qy, np.geomspace(0.2, 7.0, 40))
-q = bands["q_effective"]
-S = bands["power_mean"]
-```
-
-`power_spectrum()` 先减均值，再取 `abs(fft2(height)/height.size)**2`，满足 `power.sum() == height.var()`。`radial_spectrum()` 对二维波数环带内的实际模态作算术平均，输出模态数并跳过空环带。`S` 是每模功率，壳积分和 \(q^2\) 补偿需由使用者显式计算。详细公式与 CWT 的面积归一化见[频谱说明](docs/usage.md#fft-与环向平均)。
-
-### 探索性补列
-
-默认保留无交点列为 NaN。需要复现本次补列探索时，可显式指定 `--fill harmonic`，或调用 `harmonic_fill(height)`。它固定已知高度，在缺列区域求解周期离散拉普拉斯方程，保存的原高度和掩膜可用于核对重建范围。插值与高斯核都会影响短波功率，解释谱下降时需同时考察这些观察响应。[缺列处理说明](docs/usage.md#缺列与探索性补列)
-
-### 使用自己的粒子坐标
-
-```python
-import numpy as np
-from interfextract import (
-    hard_bin_density, gaussian_density, surface_from_density,
-    neighbour_surface, power_spectrum,
-)
-
-# positions: 只含流体粒子的(N, 3)笛卡尔坐标，使用自己的数组。
-box = np.array([[0., 12.], [0., 12.], [0., 20.]])
-shape = (24, 24, 40)
-
-rho_hard = hard_bin_density(positions, box, shape)
-rho_gauss = gaussian_density(positions, box, shape, width=0.4)
-
-h_hard, check_hard = surface_from_density(
-    rho_hard, box, level=0.4, reference_height=9., branch="continuous")
-h_gauss, check_gauss = surface_from_density(
-    rho_gauss, box, level=0.4, reference_height=9., branch="continuous")
-h_neighbour, check_neighbour = neighbour_surface(
-    positions, box, shape[:2], radius=3.5, density_threshold=0.415)
-
-if check_gauss["valid"]:
-    power, qx, qy = power_spectrum(h_gauss, box)
-```
-
-输入为流体粒子的 `(N, 3)` 笛卡尔坐标数组。`box`使用 `[[xmin, xmax], [ymin, ymax], [zmin, zmax]]`，对应三向周期的正交盒。按自己的密度、长度单位和分辨率设置盒尺寸、网格与阈值。
+- 界面 = 密度场沿 z 的**实际线性阈值交点**。`density_roots` 只找 `a ≥ level` 且 `b < level` 的**向下**交点，**绝不插值缺列**；`root_residual > 1e-10·level` 即抛错。
+- `branch = "continuous"`（默认）：`skimage.measure.marching_cubes`（Lewiner，float32 扩展数组 + 周期边界缝合）建等值面三角网格 → `connected_components` → 按「最近参考高度交点投票」取最大分量为主液膜，丢弃其余分量。`main_periodic_gate` 要求主分量不含未匹配的边界顶点，否则 `valid = False`。
+- `branch = "nearest"`：每列独立取最接近 `--reference-height` 的向下交点。`choose()` 内部是 λ = 0/1 的**棋盘色交替坐标下降**能量最小化，只有达到 `stationary` 才算 `finite_FFT`。
 
 ### 时间平均
 
-硬分箱和高斯方法均支持先平均密度，再提取界面：
+- CLI 用 `--weights trapezoid` 按**实际步号间隔**做梯形积分（`weight = step − last_step`，首帧贡献记 0 权重但保留）。
+- 高斯 / 硬分箱：**先平均密度再取面**。邻居法：**先逐帧取高度再平均**。
+- API `average_density` 需显式给 `[0.5] + [1.0]*199 + [0.5]` 表示 201 帧闭合 1τ 窗口。
 
-```python
-from interfextract import average_density
+### 有限尺寸与补列
 
-# frames按时间顺序逐帧提供positions；201帧覆盖一个闭合观察区间。
-weights = [0.5] + [1.0] * 199 + [0.5]
-rho_mean = average_density(
-    frames, box, shape, method="gaussian", weights=weights, width=0.4)
-h_mean_density, check = surface_from_density(
-    rho_mean, box, level=0.4, reference_height=9., branch="continuous")
+- 窄长盒在低 `q` 可能只有单一方向的模态。
+- `mode_count` 不等于独立采样数。
+- `harmonic_fill` 求解周期离散 Laplace 方程补列，**会压低短波功率**，仅在 `--fill harmonic` 显式请求时启用。
+
+## 程序清单
+
+| 文件 | 作用 |
+|---|---|
+| `interfextract/__init__.py` | 三种密度、时均、取面、邻居面、二维功率 |
+| `interfextract/_branch.py` | `density_roots` 交点、`choose` 分支优化与统计 |
+| `interfextract/_mesh.py` | marching cubes 周期主液膜分量 |
+| `interfextract/_packed.py` | 超过 32 个交点时的无损压缩存储 |
+| `interfextract/spectrum.py` | 环均谱 + 调和补列 |
+| `interfextract/io.py` | 流式 LAMMPS 读取（支持 `x/xu/xs`，仅 `pp pp pp`，可按 type 过滤，粒子顺序可乱） |
+| `interfextract/__main__.py` | CLI 入口 |
+| `examples/synthetic_demo.py` | 合成波形液膜跑三种方法 |
+| `examples/make_demo_dump.py` | 生成三帧 gz 轨迹 |
+| `examples/make_schematic.py` | 画 `docs/assets/methods.png`（Pillow + 中文字体） |
+| `tests/test_interfextract.py` | 质量守恒、周期平移不变、高斯 oracle、时均权重、线性交点、缺列保留、邻居最小镜像 oracle、FFT 归一化、内存上限 |
+| `tests/test_pipeline.py` | 环均保 `q⁻²`、调和补列残差、binned 高斯离散模态响应、dump 解析与拒收、CLI 掩码与显式补列 |
+
+## 运行
+
+### 依赖
+
+`numpy>=1.24`、`scipy>=1.10`、`scikit-image>=0.20`（marching cubes 必需）。
+`make_schematic.py` 额外需 Pillow 与中文字体。Python ≥ 3.10。
+
+无 `pyproject.toml` / `setup.py`，需在仓库根目录直接运行（examples 自行 `sys.path.insert`）。
+
+```sh
+python -m pip install -r requirements.txt
+
+# 生成演示轨迹
+python examples/make_demo_dump.py output/demo.dump.gz
+
+# 三种方法一起跑
+python -m interfextract output/demo.dump.gz --types 1 \
+  --methods hard gaussian neighbor \
+  --shape 24 24 40 --level 0.4 --reference-height 9 \
+  --output output/demo_analysis
+
+# 测试
+python -m unittest discover -s tests -v
 ```
 
-在上述二聚体液膜的单轨迹对照中，高斯密度经1τ平均后，$q\sigma=5$–$7$与$7$–$10$频段的功率相对瞬时结果分别降低约51%和59%，呈现出密度时间平均与界面提取共同带来的短波观测变化。
+### 输出
 
-平均顺序决定所比较的量：平均密度后取面、平均高度后算谱、逐帧算谱后平均，分别保留不同的时间信息。
+`--output` 指定的目录**必须不存在**（已存在即报错）。产物：
 
-<details>
-<summary>界面分支与功率谱约定</summary>
+- `<method>.npz` —— `height_observed` / `missing_mask` / `box`，成功时含 `height_fft` / `power` / `qx` / `qy`
+- `<method>_radial.csv` —— 环均谱
+- `summary.json` —— 参数、帧数、步号区间、`weight_sum`、各方法检查、`fft_written`、NPZ 的 SHA256
 
-- 界面高度取自实际密度的线性阈值交点。无交点的列标记为NaN，`valid=True`表示通过完整界面检查，可进行FFT。
-- `branch="continuous"`跟踪周期主液膜分支；`branch="nearest"`逐列选择最接近指定参考高度的实际向下交点。参考高度由调用者给定。
-- 连续主液膜算法由本仓库实现。它保留主液膜的交点，并分别记录原始缺列与分支筛选后的覆盖情况。
-- 功率采用减均值后的二维FFT每模幅值平方，并检查Parseval关系；环均谱使用每模平均。
-- 高斯实现逐粒子直接求和。处理大网格时，按可用内存设置 `shape` 与 `max_cells`。
+### 内存
 
-</details>
+`max_cells` 默认 `2×10⁷`；双精度下至少需要 `8 · Nx · Ny · Nz` 字节。
 
-## 文件与数据
+## 相关仓库
 
-```text
-interfextract/            三种密度定义、界面提取、时间平均与二维功率
-interfextract/io.py       LAMMPS正交周期轨迹逐帧读取
-interfextract/spectrum.py 每模环均谱、显式周期调和补列
-interfextract/__main__.py 轨迹→界面→二维FFT→CSV命令行入口
-examples/synthetic_demo.py  无需私有数据的演示
-examples/make_demo_dump.py 三帧合成LAMMPS输入
-docs/usage.md             参数、输入输出、频谱公式及复现命令
-tests/                   质量、周期边界、真实交点、缺列和FFT检查
-docs/assets/             方法示意图与已授权展示的截面图
-```
-
-仓库提供代码、说明与展示图；MD轨迹和场数据由使用者提供。示意图源码为 `examples/make_schematic.py`，绘制时需要Pillow与中文字体。
-
-## 方法来源
-
-- [Willis & Freund, *Physics of Fluids* **22**, 022002 (2010)](https://doi.org/10.1063/1.3326077)：分箱密度、时间平均与阈值界面。
-- [Liu, Zhao, Lockerby & Sprittles, *Physical Review E* **107**, 015105 (2023)](https://doi.org/10.1103/PhysRevE.107.015105)：粒子邻居密度分类与最高液体粒子取面。
-- 本仓库实现高斯密度观察与连续主液膜分支，并在同一粒子构型上比较三种界面。
+| 仓库 | 关系 |
+|---|---|
+| [sle-tcw](https://github.com/alpha1958627/sle-tcw) | 连续介质 SLE 求解，谱可与本仓库的 MD 实测谱对照 |
+| [ouse-sle](https://github.com/alpha1958627/ouse-sle) | OU–SE 关联噪声生成，提供理论侧的噪声模型 |
+| [supported-film-rupture](https://github.com/alpha1958627/supported-film-rupture) | 附壁膜 SLE 求解与 TCW 谱 |
